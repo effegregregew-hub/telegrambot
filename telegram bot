@@ -1,0 +1,935 @@
+import os
+import logging
+import sqlite3
+import asyncio
+from datetime import datetime, timedelta
+from aiogram import Bot, Dispatcher, executor, types
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.utils.exceptions import BotBlocked, ChatNotFound
+import nest_asyncio
+nest_asyncio.apply()
+
+# ---------------- CONFIG ----------------
+# ---------------- CONFIG ----------------
+BOT_TOKEN = os.getenv("BOT_TOKEN", "7951641184:AAHqAU32oQcO7pZ8xgsvjCxmb0yM2VXZnNQ")
+ADMIN_IDS = [7613712615]  
+VIP_PRICE = os.getenv("VIP_PRICE", "30000 so'm/oy")
+PAYMENT_INFO = os.getenv("PAYMENT_INFO", "5440810318892733")
+DB_PATH = os.getenv("DB_PATH", "bot.db")
+
+
+# ---------------- LOGGING ----------------
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
+
+# ---------------- DB SETUP ----------------
+conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+cursor = conn.cursor()
+
+cursor.executescript("""
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_id INTEGER UNIQUE,
+    username TEXT,
+    is_vip INTEGER DEFAULT 0,
+    vip_expire TEXT DEFAULT NULL,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS folders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    parent_id INTEGER DEFAULT NULL,
+    is_vip INTEGER DEFAULT 0,
+    created_by_admin_id INTEGER,
+    is_closed INTEGER DEFAULT 0,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id INTEGER,
+    file_type TEXT, -- 'document','photo','video','text'
+    file_id TEXT,   -- telegram file_id (for media) or NULL for text posts (store text in caption)
+    caption TEXT,
+    is_vip INTEGER DEFAULT 0,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    screenshot_file_id TEXT,
+    status TEXT DEFAULT 'pending', -- pending, accepted, declined
+    created_at TEXT
+);
+""")
+conn.commit()
+
+# ---------------- BOT SETUP ----------------
+bot = Bot(token=BOT_TOKEN, parse_mode='HTML')
+dp = Dispatcher(bot)
+
+# ---------------- IN-MEMORY STATES ----------------
+# For admins: simple FSM stored here
+admin_states = {}
+# YANGI QO'SHIMCHA: Foydalanuvchi holatlari uchun
+user_states = {}
+# admin_states[admin_id] = {"action": "creating_folder"/"adding_files"/"renaming_folder"/"choosing_parent"/..., "temp": {...}}
+
+def set_admin_state(admin_id, action, temp=None):
+    admin_states[admin_id] = {"action": action, "temp": temp or {}}
+
+def get_admin_state(admin_id):
+    return admin_states.get(admin_id)
+
+def clear_admin_state(admin_id):
+    if admin_id in admin_states:
+        del admin_states[admin_id]
+
+# ---------------- HELPERS ----------------
+def now_iso():
+    return datetime.now().isoformat()
+
+def add_user_if_not_exists(tg_user: types.User):
+    cursor.execute(
+        "INSERT OR IGNORE INTO users (telegram_id, username, created_at) VALUES (?, ?, ?)",
+        (tg_user.id, tg_user.username or "", now_iso())
+    )
+    conn.commit()
+
+def user_is_vip(telegram_id: int) -> bool:
+    """
+    Checks if a user is an active VIP.
+    Also performs a lazy update: if the VIP has expired, it revokes the status in the DB.
+    """
+    cursor.execute("SELECT is_vip, vip_expire FROM users WHERE telegram_id=?", (telegram_id,))
+    r = cursor.fetchone()
+    if not r or not r[0]:
+        return False  # Not a VIP or no record
+
+    is_vip_db, expire_date_str = r
+    if not expire_date_str:
+        return True # Legacy VIP without an expiration date
+
+    try:
+        expire_date = datetime.fromisoformat(expire_date_str)
+        if expire_date > datetime.now():
+            return True # VIP is active
+        else:
+            # VIP has expired, update DB and return False
+            cursor.execute("UPDATE users SET is_vip=0 WHERE telegram_id=?", (telegram_id,))
+            conn.commit()
+            return False
+    except ValueError:
+        # Invalid date format in DB
+        return False
+
+
+def make_user_vip_by_rowid(user_row_id: int):
+    # This function is now mainly used by the payment callback
+    expire_date = datetime.now() + timedelta(days=30)
+    cursor.execute("UPDATE users SET is_vip=1, vip_expire=? WHERE id=?", (expire_date.isoformat(), user_row_id))
+    conn.commit()
+
+def get_main_reply_keyboard(include_vip_button=True):
+    """
+    Build a reply keyboard resembling the screenshot: each folder as a big button (one per row).
+    For admins, /admin is separate command; here we show dynamic folder buttons.
+    """
+    kb = ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
+    cursor.execute("SELECT title, is_vip FROM folders WHERE parent_id IS NULL ORDER BY id")
+    rows = cursor.fetchall()
+    for title, is_vip in rows:
+        label = f"{title}{' 🔒' if is_vip else ''}"
+        kb.add(KeyboardButton(label))
+    if include_vip_button:
+        kb.add(KeyboardButton("⭐ VIP bo'lish"))
+    # YANGI QO'SHIMCHA: Adminga xabar yuborish tugmasi
+    kb.add(KeyboardButton("✍️ Adminga xabar yuborish"))
+    return kb
+
+def get_reply_keyboard_for_folder(parent_id):
+    kb = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    # list child folders
+    cursor.execute("SELECT id, title, is_vip FROM folders WHERE parent_id=? ORDER BY id", (parent_id,))
+    rows = cursor.fetchall()
+    for fid, title, is_vip in rows:
+        label = f"{title}{' 🔒' if is_vip else ''}"
+        kb.add(KeyboardButton(label))
+    # add admin control buttons if user is admin? We'll keep standard navigation
+    kb.add(KeyboardButton("⬅️ Orqaga"))
+    kb.add(KeyboardButton("🏠 Menuga qaytish"))
+    return kb
+
+def find_folder_by_title_and_parent(title_text: str, parent_id):
+    """
+    title_text may include trailing ' 🔒' if shown on button; strip it.
+    Returns folder row (id, title, parent_id, is_vip) or None.
+    """
+    title_text = title_text.strip()
+    if title_text.endswith("🔒"):
+        title_text = title_text[:-1].strip()
+    # Try exact match within parent
+    cursor.execute("SELECT id, title, parent_id, is_vip FROM folders WHERE parent_id IS ? AND title=?", (parent_id, title_text))
+    r = cursor.fetchone()
+    if r:
+        return r
+    # fallback: search any folder with this title (non-unique titles possible)
+    cursor.execute("SELECT id, title, parent_id, is_vip FROM folders WHERE title=?", (title_text,))
+    r = cursor.fetchone()
+    return r
+
+def list_files_in_folder(folder_id):
+    cursor.execute("SELECT id, file_type, file_id, caption, is_vip FROM files WHERE folder_id=? ORDER BY id", (folder_id,))
+    return cursor.fetchall()
+
+# Inline keyboard for admin payment actions
+def payments_action_kb(payment_id):
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("Qabul qilish ✅", callback_data=f"pay_accept_{payment_id}"),
+        InlineKeyboardButton("Rad etish ❌", callback_data=f"pay_decline_{payment_id}")
+    )
+    return kb
+
+# ---------------- USER FLOWS (START) ----------------
+
+@dp.message_handler(commands=['start'])
+async def cmd_start(message: types.Message):
+    try:
+        add_user_if_not_exists(message.from_user)
+        kb = get_main_reply_keyboard()
+        text = "Salom! Menyudan kerakli bo'limni tanlang."
+        # If admin, add admin hint
+        if message.from_user.id in ADMIN_IDS:
+            text = "Salom Admin! /admin orqali boshqaruvga o'ting.\n\n" + text
+        await message.reply(text, reply_markup=kb)
+    except Exception as e:
+        log.exception("start error: %s", e)
+        await message.reply("Xatolik yuz berdi, keyinroq urinib ko'ring.")
+
+# ---------------- ADMIN COMMANDS & CALLBACKS ----------------
+
+@dp.message_handler(commands=['admin'])
+async def admin_command(message: types.Message):
+    uid = message.from_user.id
+    if uid not in ADMIN_IDS:
+        await message.reply("Siz admin emassiz.")
+        return
+    # show admin main keyboard (reply)
+    kb = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    kb.add(KeyboardButton("➕ Asosiy folder yaratish"))
+    kb.add(KeyboardButton("➕ Ichki tugma yaratish"))
+    kb.add(KeyboardButton("📂 Folderlarni ko'rish"))
+    kb.add(KeyboardButton("📥 Fayl qo'shish (folder tanlang)"))
+    kb.add(KeyboardButton("📣 Barchaga xabar yuborish"))
+    kb.add(KeyboardButton("✅ Oddiy userlarga xabar"), KeyboardButton("⭐ VIP userlarga xabar"))
+    kb.add(KeyboardButton("👥 VIP ro'yxat"))
+    kb.add(KeyboardButton("💳 To'lovlar"))
+    kb.add(KeyboardButton("🏠 Menuga qaytish"))
+    await message.reply("Admin panel — Kerakli amalni tanlang:", reply_markup=kb)
+
+@dp.message_handler(lambda m: m.text == "➕ Asosiy folder yaratish" and m.from_user.id in ADMIN_IDS)
+async def admin_create_root_folder(message: types.Message):
+    set_admin_state(message.from_user.id, "creating_folder", {"parent_id": None})
+    await message.reply("Yangi asosiy folder nomini yuboring:")
+
+@dp.message_handler(lambda m: m.text == "➕ Ichki tugma yaratish" and m.from_user.id in ADMIN_IDS)
+async def admin_create_subfolder(message: types.Message):
+    uid = message.from_user.id
+    # show main folders to choose parent
+    cursor.execute("SELECT id, title FROM folders WHERE parent_id IS NULL ORDER BY id")
+    rows = cursor.fetchall()
+    if not rows:
+        await message.reply("Asosiy folderlar topilmadi. Avval asosiy folder yarating.")
+        return
+    kb = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    for fid, title in rows:
+        kb.add(KeyboardButton(title))
+    await message.reply("Qaysi asosiy folderga ichki tugma qo'shmoqchisiz? Asosiy tugmani tanlang (nomini yuboring).", reply_markup=kb)
+    set_admin_state(uid, "choosing_parent_for_sub", {})
+
+@dp.message_handler(lambda m: m.text == "📂 Folderlarni ko'rish" and m.from_user.id in ADMIN_IDS)
+async def admin_list_folders(message: types.Message):
+    cursor.execute("SELECT id, title, parent_id, is_vip FROM folders ORDER BY id")
+    rows = cursor.fetchall()
+    if not rows:
+        await message.reply("Folderlar mavjud emas.")
+        return
+    lines = []
+    for fid, title, parent, is_vip in rows:
+        parent_str = f"parent:{parent}" if parent else "root"
+        vip_str = "VIP" if is_vip else "Ochiq"
+        lines.append(f"{fid}. {title} ({parent_str}) [{vip_str}]")
+    # show as text and a keyboard to manage specific folder
+    await message.reply("\n".join(lines))
+    # create keyboard to manage by id or return
+    kb = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    kb.add(KeyboardButton("Tugma ID bilan boshqarish (id yuboring)"))
+    kb.add(KeyboardButton("🏠 Menuga qaytish"))
+    await message.reply("Boshqarish uchun 'Tugma ID bilan boshqarish' tugmasini bosing.", reply_markup=kb)
+
+@dp.message_handler(lambda m: m.text == "📥 Fayl qo'shish (folder tanlang)" and m.from_user.id in ADMIN_IDS)
+async def admin_select_folder_for_adding(message: types.Message):
+    uid = message.from_user.id
+    cursor.execute("SELECT id, title FROM folders ORDER BY id")
+    rows = cursor.fetchall()
+    if not rows:
+        await message.reply("Folderlar mavjud emas. Avval folder yarating.")
+        return
+    kb = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    for fid, title in rows:
+        kb.add(KeyboardButton(f"{fid} - {title}"))
+    await message.reply("Qaysi folderga fayl qo'shasiz? Ro'yxatdan tanlang.", reply_markup=kb)
+    set_admin_state(uid, "awaiting_folder_id_for_add", {})
+
+@dp.message_handler(lambda m: m.text and m.text.startswith("Tugma ID bilan boshqarish") and m.from_user.id in ADMIN_IDS)
+async def ask_for_folder_id(message: types.Message):
+    uid = message.from_user.id
+    await message.reply("Iltimos boshqariladigan folder ID sini yuboring (raqam):")
+    set_admin_state(uid, "awaiting_folder_id_for_manage", {})
+
+@dp.message_handler(lambda m: m.text == "Fayllarni ko'rish" and m.from_user.id in ADMIN_IDS)
+async def admin_view_files_in_folder(message: types.Message):
+    uid = message.from_user.id
+    state = get_admin_state(uid)
+    if not state or state["action"] != "managing_folder":
+        await message.reply("Boshqarilayotgan folder yo'q. /admin bilan boshlang.")
+        return
+    folder_id = state["temp"]["folder_id"]
+    files = list_files_in_folder(folder_id)
+    if not files:
+        await message.reply("Bu folderda fayl yo'q.")
+        return
+    for fid, ftype, file_id, caption, fvip in files:
+        vip_tag = " (VIP)" if fvip else ""
+        msg = f"ID:{fid} Type:{ftype}{vip_tag}\nCaption: {caption or ''}"
+        await message.reply(msg)
+    # show manage options again
+    await message.reply("Yana bir amal tanlang yoki 'END' bilan chiqish.", reply_markup=ReplyKeyboardMarkup(resize_keyboard=True).add(KeyboardButton("Fayl o'chirish (id yuboring)"), KeyboardButton("🏠 Menuga qaytish")))
+
+@dp.message_handler(lambda m: m.text == "Fayl qo'shish ➕" and m.from_user.id in ADMIN_IDS)
+async def admin_choose_folder_for_add(message: types.Message):
+    uid = message.from_user.id
+    cursor.execute("SELECT id, title FROM folders ORDER BY id")
+    rows = cursor.fetchall()
+    if not rows:
+        await message.reply("Folderlar mavjud emas. Avval folder yarating.")
+        return
+    kb = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    for fid, title in rows:
+        kb.add(KeyboardButton(f"{fid} - {title}"))
+    await message.reply("Qaysi folderga fayl qo'shasiz? ID - Title formatida yuboring (masalan: 3 - CapCut).", reply_markup=kb)
+    set_admin_state(uid, "awaiting_folder_id_for_add", {})
+
+@dp.message_handler(lambda m: m.text and m.text.strip().upper() == "END" and m.from_user.id in ADMIN_IDS)
+async def admin_end_adding(message: types.Message):
+    uid = message.from_user.id
+    state = get_admin_state(uid)
+    if not state:
+        await message.reply("Hech qanday jarayon topilmadi.")
+        return
+    action = state["action"]
+    temp = state["temp"]
+    if action == "adding_files":
+        folder_id = temp.get("folder_id")
+        clear_admin_state(uid)
+        await message.reply(f"Fayl yuklash tugallandi. Folder ID: {folder_id}", reply_markup=get_main_reply_keyboard())
+        return
+    # other endings
+    clear_admin_state(uid)
+    await message.reply("Jarayon tugallandi.", reply_markup=get_main_reply_keyboard())
+
+@dp.message_handler(lambda m: m.text == "Nomini o'zgartirish ✏️" and m.from_user.id in ADMIN_IDS)
+async def admin_rename_folder_start(message: types.Message):
+    uid = message.from_user.id
+    state = get_admin_state(uid)
+    if not state or state["action"] != "managing_folder":
+        await message.reply("Folderni boshqarish uchun oldin ID bilan tanlang.")
+        return
+    await message.reply("Yangi nomini yuboring:")
+    set_admin_state(uid, "renaming_folder", {"folder_id": state["temp"]["folder_id"]})
+
+@dp.message_handler(lambda m: m.text == "VIP/Ochiq almashtirish" and m.from_user.id in ADMIN_IDS)
+async def admin_toggle_vip(message: types.Message):
+    uid = message.from_user.id
+    state = get_admin_state(uid)
+    if not state or state["action"] != "managing_folder":
+        await message.reply("Folderni boshqarish uchun oldin ID bilan tanlang.")
+        return
+    fid = state["temp"]["folder_id"]
+    cursor.execute("SELECT is_vip FROM folders WHERE id=?", (fid,))
+    r = cursor.fetchone()
+    if not r:
+        await message.reply("Folder topilmadi.")
+        return
+    new = 0 if r[0] else 1
+    cursor.execute("UPDATE folders SET is_vip=? WHERE id=?", (new, fid))
+    conn.commit()
+    await message.reply(f"Folder VIP holati yangilandi: {'VIP' if new else 'Ochiq'}")
+
+@dp.message_handler(lambda m: m.text == "Tugmani o'chirish 🗑️" and m.from_user.id in ADMIN_IDS)
+async def admin_delete_folder(message: types.Message):
+    uid = message.from_user.id
+    state = get_admin_state(uid)
+    if not state or state["action"] != "managing_folder":
+        await message.reply("Folderni boshqarish uchun oldin ID bilan tanlang.")
+        return
+    fid = state["temp"]["folder_id"]
+    # delete files, subfolders, folder itself (simple recursive)
+    cursor.execute("DELETE FROM files WHERE folder_id=?", (fid,))
+    cursor.execute("DELETE FROM folders WHERE parent_id=?", (fid,))
+    cursor.execute("DELETE FROM folders WHERE id=?", (fid,))
+    conn.commit()
+    clear_admin_state(uid)
+    await message.reply(f"Folder #{fid} va ichidagi fayllar o'chirildi.", reply_markup=get_main_reply_keyboard())
+
+@dp.message_handler(lambda m: m.text == "👥 VIP ro'yxat" and m.from_user.id in ADMIN_IDS)
+async def admin_list_vips(message: types.Message):
+    cursor.execute("SELECT telegram_id, username, created_at FROM users WHERE is_vip=1 ORDER BY id")
+    rows = cursor.fetchall()
+    if not rows:
+        await message.reply("VIP foydalanuvchilar yo'q.")
+        return
+    lines = []
+    for tgid, uname, created in rows:
+        lines.append(f"@{uname or tgid} (ID: {tgid})")
+    await message.reply("VIP foydalanuvchilar:\n" + "\n".join(lines))
+
+@dp.message_handler(lambda m: m.text == "💳 To'lovlar" and m.from_user.id in ADMIN_IDS)
+async def admin_list_payments(message: types.Message):
+    cursor.execute("SELECT p.id, u.telegram_id, u.username, p.status, p.created_at FROM payments p LEFT JOIN users u ON p.user_id=u.id ORDER BY p.created_at DESC")
+    rows = cursor.fetchall()
+    if not rows:
+        await message.reply("To'lov so'rovlari yo'q.")
+        return
+    for pid, tgid, uname, status, created in rows:
+        txt = f"ID:{pid} User:@{uname or tgid} Status:{status} Time:{created}"
+        await message.reply(txt, reply_markup=payments_action_kb(pid))
+
+# ---------------- YANGI FUNKSIYALAR: ADMIN VA FOYDALANUVCHI ALOQASI ----------------
+
+# 1. Foydalanuvchi "Adminga xabar yuborish" tugmasini bosganda
+@dp.message_handler(lambda m: m.text == "✍️ Adminga xabar yuborish")
+async def ask_for_message_to_admin(message: types.Message):
+    user_states[message.from_user.id] = {"action": "messaging_admin"}
+    await message.reply("Adminga yuboriladigan xabaringizni yozing:", reply_markup=types.ReplyKeyboardRemove())
+
+# 2. Admin "Barchaga xabar yuborish" tugmasini bosganda
+@dp.message_handler(lambda m: m.text == "📣 Barchaga xabar yuborish" and m.from_user.id in ADMIN_IDS)
+async def ask_for_broadcast_message(message: types.Message):
+    set_admin_state(message.from_user.id, "broadcasting_all")
+    await message.reply("Barcha foydalanuvchilarga yuboriladigan xabarni yuboring (matn, rasm, video, hujjat). Bekor qilish uchun /cancel")
+
+@dp.message_handler(lambda m: m.text == "✅ Oddiy userlarga xabar" and m.from_user.id in ADMIN_IDS)
+async def ask_for_broadcast_regular_message(message: types.Message):
+    set_admin_state(message.from_user.id, "broadcasting_regular")
+    await message.reply("Faqat ODDDIY foydalanuvchilarga yuboriladigan xabarni yuboring. Bekor qilish uchun /cancel")
+
+@dp.message_handler(lambda m: m.text == "⭐ VIP userlarga xabar" and m.from_user.id in ADMIN_IDS)
+async def ask_for_broadcast_vip_message(message: types.Message):
+    set_admin_state(message.from_user.id, "broadcasting_vip")
+    await message.reply("Faqat VIP foydalanuvchilarga yuboriladigan xabarni yuboring. Bekor qilish uchun /cancel")
+
+
+# 3. Adminning broadcast xabarini qabul qilib, uni tegishli guruhga yuborish
+@dp.message_handler(
+    lambda m: get_admin_state(m.from_user.id) and get_admin_state(m.from_user.id).get("action") in ["broadcasting_all", "broadcasting_regular", "broadcasting_vip"],
+    content_types=types.ContentTypes.ANY
+)
+async def process_broadcast_message(message: types.Message):
+    admin_id = message.from_user.id
+    state = get_admin_state(admin_id)
+    action = state["action"]
+
+    if message.text == "/cancel":
+        clear_admin_state(admin_id)
+        await message.reply("Broadcast bekor qilindi.", reply_markup=get_main_reply_keyboard()) # get_main_reply_keyboard() admin uchun boshqa klaviatura qaytarishi kerak
+        return
+
+    clear_admin_state(admin_id)
+    await message.reply("Xabar yuborish boshlandi... Bu biroz vaqt olishi mumkin.")
+    
+    users = []
+    target_group = ""
+    if action == "broadcasting_all":
+        cursor.execute("SELECT telegram_id FROM users")
+        users = cursor.fetchall()
+        target_group = "Barcha"
+    elif action == "broadcasting_regular":
+        cursor.execute("SELECT telegram_id FROM users WHERE is_vip = 0")
+        users = cursor.fetchall()
+        target_group = "Oddiy"
+    elif action == "broadcasting_vip":
+        cursor.execute("SELECT telegram_id FROM users WHERE is_vip = 1")
+        users = cursor.fetchall()
+        target_group = "VIP"
+
+    success_count = 0
+    fail_count = 0
+    
+    for (user_id,) in users:
+        try:
+            await bot.copy_message(user_id, admin_id, message.message_id)
+            success_count += 1
+            await asyncio.sleep(0.1) # Telegram limitlariga tushmaslik uchun
+        except (BotBlocked, ChatNotFound):
+            fail_count += 1
+        except Exception as e:
+            fail_count += 1
+            log.error(f"Broadcast xatosi (user: {user_id}): {e}")
+    
+    await message.reply(f"{target_group} foydalanuvchilarga xabar yuborish yakunlandi.\n✅ Yuborildi: {success_count}\n❌ Bloklaganlar: {fail_count}")
+
+
+# 4. Admin foydalanuvchiga javob berish tugmasini bosganda (inline)
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("reply_to_"))
+async def cb_reply_to_user(callback: types.CallbackQuery):
+    user_id_to_reply = int(callback.data.split("_")[2])
+    admin_id = callback.from_user.id
+    if admin_id not in ADMIN_IDS:
+        await callback.answer("Siz admin emassiz.")
+        return
+    
+    set_admin_state(admin_id, "replying_to_user", {"user_id": user_id_to_reply})
+    await callback.message.answer(f"Foydalanuvchi (ID: {user_id_to_reply}) uchun javobingizni yozing:")
+    await callback.answer("Javob yozish rejimiga o'tildi.")
+
+# ---------------- USER FLOWS (CONTINUED) ----------------
+
+# >>>>> MUHIM O'ZGARTIRISH <<<<<
+@dp.message_handler(lambda m: m.text == "⭐ VIP bo'lish")
+async def on_vip_button(message: types.Message):
+    uid = message.from_user.id
+    try:
+        cursor.execute("SELECT is_vip, vip_expire FROM users WHERE telegram_id=?", (uid,))
+        r = cursor.fetchone()
+        
+        is_active_vip = False
+        if r and r[0] and r[1]:
+            expire_date = datetime.fromisoformat(r[1])
+            if expire_date > datetime.now():
+                is_active_vip = True
+                expire_formatted = expire_date.strftime("%d.%m.%Y %H:%M")
+        
+        if is_active_vip:
+            await message.reply(f"Siz allaqachon VIP a'zosiz.\n\nObunangiz tugash sanasi: <b>{expire_formatted}</b>")
+        else:
+            text = f"VIP bo'lish narxi: {VIP_PRICE}\nTo'lov uchun: {PAYMENT_INFO}\n\nTo'lovni amalga oshirganingizdan so'ng, to'lov skrinshotini shu chatga yuboring. Adminlar tekshiradi va tasdiqlaydi."
+            await message.reply(text)
+
+    except Exception as e:
+        log.exception("vip info error: %s", e)
+        await message.reply("Xatolik yuz berdi.")
+# >>>>> O'ZGARTIRISH TUGADI <<<<<
+
+
+# Handle navigation with reply keyboard: folder names, back, home
+# We'll maintain a small in-memory map for user navigation current_folder
+user_nav = {}  # user_nav[telegram_id] = current_folder_id (None => main)
+
+@dp.message_handler(lambda m: m.text == "🏠 Menuga qaytish")
+async def go_home(message: types.Message):
+    user_nav[message.from_user.id] = None
+    await message.reply("Asosiy menyu:", reply_markup=get_main_reply_keyboard())
+
+
+@dp.message_handler(lambda m: m.text == "⬅️ Orqaga")
+async def go_back(message: types.Message):
+    uid = message.from_user.id
+    curr = user_nav.get(uid)
+    if not curr:
+        await message.reply("Siz asosiy menyudasiz.", reply_markup=get_main_reply_keyboard())
+        return
+    # find parent of current
+    cursor.execute("SELECT parent_id FROM folders WHERE id=?", (curr,))
+    r = cursor.fetchone()
+    parent = r[0] if r else None
+    user_nav[uid] = parent
+    if parent is None:
+        await message.reply("Asosiy menyu:", reply_markup=get_main_reply_keyboard())
+    else:
+        await message.reply("Orqaga:", reply_markup=get_reply_keyboard_for_folder(parent))
+        
+# ---------------- MEDIA HANDLERS (for both admin and user) ----------------
+
+@dp.message_handler(content_types=types.ContentType.PHOTO)
+async def photos_handler(message: types.Message):
+    uid = message.from_user.id
+    state = get_admin_state(uid)
+    # If admin in adding_files state -> save photo to specified folder
+    if state and state["action"] == "adding_files":
+        temp = state["temp"]
+        folder_id = temp.get("folder_id")
+        is_vip_flag = temp.get("is_vip", 0)
+        file_id = message.photo[-1].file_id
+        caption = message.caption or ""
+        cursor.execute("INSERT INTO files (folder_id, file_type, file_id, caption, is_vip, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                       (folder_id, "photo", file_id, caption, is_vip_flag, now_iso()))
+        conn.commit()
+        await message.reply("Rasm saqlandi. Davom ettiring yoki tugatish uchun 'END' yozing.")
+        return
+
+    # else treat as payment screenshot
+    add_user_if_not_exists(message.from_user)
+    cursor.execute("SELECT id FROM users WHERE telegram_id=?", (uid,))
+    row = cursor.fetchone()
+    user_row_id = row[0] if row else None
+    file_id = message.photo[-1].file_id
+    cursor.execute("INSERT INTO payments (user_id, screenshot_file_id, status, created_at) VALUES (?, ?, ?, ?)",
+                   (user_row_id, file_id, "pending", now_iso()))
+    payment_id = cursor.lastrowid
+    conn.commit()
+
+    # Adminga yuboriladigan xabar matnini formatlash
+    user = message.from_user
+    full_name = user.full_name.replace('<', '&lt;').replace('>', '&gt;') # HTML injection oldini olish
+    username_str = f"@{user.username}" if user.username else "Mavjud emas"
+    
+    text = (
+        f"Yangi VIP to'lov so'rovi:\n\n"
+        f"👤 <b>Ism Familiya:</b> {full_name}\n"
+        f"🔗 <b>Username:</b> {username_str}\n"
+        f"🆔 <b>Telegram ID:</b> <code>{user.id}</code>\n\n"
+        f"🧾 <b>To'lov ID:</b> {payment_id}"
+    )
+
+    # forward to admins with accept/decline inline buttons
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_photo(aid, file_id, caption=text, reply_markup=payments_action_kb(payment_id))
+        except (BotBlocked, ChatNotFound):
+            log.warning("Cannot notify admin %s", aid)
+        except Exception as e:
+            log.exception("Failed to forward payment to admin %s: %s", aid, e)
+    await message.reply("To'lov skrinshoti adminlarga yuborildi. Tasdiqlanishni kuting.")
+
+@dp.message_handler(content_types=[types.ContentType.DOCUMENT, types.ContentType.VIDEO])
+async def document_or_video_handler(message: types.Message):
+    uid = message.from_user.id
+    state = get_admin_state(uid)
+    if state and state["action"] == "adding_files":
+        temp = state["temp"]
+        folder_id = temp.get("folder_id")
+        is_vip_flag = temp.get("is_vip", 0)
+        caption = message.caption or ""
+        if message.document:
+            file_id = message.document.file_id
+            ftype = "document"
+        elif message.video:
+            file_id = message.video.file_id
+            ftype = "video"
+        else:
+            await message.reply("Qabul qilib bo'lmadi.")
+            return
+        cursor.execute("INSERT INTO files (folder_id, file_type, file_id, caption, is_vip, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                       (folder_id, ftype, file_id, caption, is_vip_flag, now_iso()))
+        conn.commit()
+        await message.reply("Fayl/video saqlandi. Davom ettiring yoki tugatish uchun 'END' yozing.")
+        return
+    # otherwise ignore or inform user
+    await message.reply("Iltimos, fayl yuborish uchun admin tugmasidan foydalaning yoki to'lov skrinshoti yuboring (VIP).")
+
+# ---------------- THE LAST TEXT HANDLER (CATCH-ALL) ----------------
+# Bu handler doim eng oxirida turishi kerak
+
+@dp.message_handler(lambda m: True, content_types=types.ContentTypes.TEXT)
+async def handle_text_navigation(message: types.Message):
+    uid = message.from_user.id
+    text = (message.text or "").strip()
+    
+    # >>>>> MUHIM O'ZGARTIRISH <<<<<
+    user_state = user_states.get(uid)
+    if user_state:
+        if user_state.get("action") == "messaging_admin":
+            user = message.from_user
+            full_name = user.full_name.replace('<', '&lt;').replace('>', '&gt;')
+            username_str = f"@{user.username}" if user.username else "Mavjud emas"
+            
+            user_info = (
+                f"Yangi xabar:\n\n"
+                f"👤 <b>Kimdan:</b> {full_name}\n"
+                f"🔗 <b>Username:</b> {username_str}\n"
+                f"🆔 <b>Telegram ID:</b> <code>{user.id}</code>"
+            )
+
+            reply_kb = InlineKeyboardMarkup().add(
+                InlineKeyboardButton("Javob yozish ↩️", callback_data=f"reply_to_{uid}")
+            )
+            for admin_id in ADMIN_IDS:
+                try:
+                    await bot.send_message(admin_id, user_info)
+                    await bot.copy_message(admin_id, uid, message.message_id, reply_markup=reply_kb)
+                except Exception as e:
+                    log.error(f"Adminga xabar yuborishda xato: {e}")
+            await message.reply("Xabaringiz adminga yuborildi.", reply_markup=get_main_reply_keyboard())
+            del user_states[uid] # Holatni tozalash
+            return # Boshqa handler'lar ishlamasligi uchun
+    # >>>>> O'ZGARTIRISH TUGADI <<<<<
+
+    if text.startswith("/"):
+        return
+
+    # Check admin FSM first
+    state = get_admin_state(uid)
+    if state and uid in ADMIN_IDS:
+        try:
+            action = state["action"]
+            temp = state["temp"]
+            
+            if action == "replying_to_user":
+                user_id_to_reply = temp.get("user_id")
+                try:
+                    await bot.send_message(user_id_to_reply, "<b>Admindan javob:</b>")
+                    await bot.copy_message(user_id_to_reply, uid, message.message_id)
+                    await message.reply(f"Javob foydalanuvchiga (ID: {user_id_to_reply}) yuborildi.")
+                except (BotBlocked, ChatNotFound):
+                    await message.reply("Bu foydalanuvchi botni bloklagan, xabar yuborib bo'lmadi.")
+                except Exception as e:
+                    await message.reply(f"Xabar yuborishda xatolik: {e}")
+                clear_admin_state(uid)
+                return
+            
+            if action == "choosing_parent_for_sub":
+                cursor.execute("SELECT id FROM folders WHERE title=? AND parent_id IS NULL", (text,))
+                r = cursor.fetchone()
+                if not r:
+                    await message.reply("Asosiy folder topilmadi. Ro'yxatdan tanlang.")
+                    return
+                parent_id = r[0]
+                temp["parent_id"] = parent_id
+                set_admin_state(uid, "creating_folder", temp)
+                await message.reply(f"'{text}' folderi tanlandi. Endi uning ichiga yaratiladigan yangi tugma nomini yuboring:")
+                return
+
+            if action == "creating_folder":
+                temp["title"] = text
+                admin_states[uid]["temp"] = temp
+                kb = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+                kb.add(KeyboardButton("Ochiq (Free)"), KeyboardButton("VIP (Paid)"))
+                kb.add(KeyboardButton("Bekor qilish"))
+                await message.reply("Tugma turi: Ochiq yoki VIP? Tanlang:", reply_markup=kb)
+                set_admin_state(uid, "creating_folder_step2", temp)
+                return
+            
+            if action == "creating_folder_step2":
+                if text.lower().startswith("bekor"):
+                    clear_admin_state(uid)
+                    await message.reply("Yaratish bekor qilindi.", reply_markup=get_main_reply_keyboard())
+                    return
+                is_vip = 1 if "vip" in text.lower() else 0
+                temp["is_vip"] = is_vip
+                parent_id = temp.get("parent_id")
+                cursor.execute("INSERT INTO folders (title, parent_id, is_vip, created_by_admin_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                               (temp["title"], parent_id, is_vip, uid, now_iso()))
+                conn.commit()
+                clear_admin_state(uid)
+                await message.reply(f"'{temp['title']}' nomli tugma yaratildi.", reply_markup=get_main_reply_keyboard())
+                return
+
+            if action == "renaming_folder":
+                folder_id = temp.get("folder_id")
+                new_name = text
+                cursor.execute("UPDATE folders SET title=? WHERE id=?", (new_name, folder_id))
+                conn.commit()
+                clear_admin_state(uid)
+                await message.reply(f"Folder #{folder_id} nomi '{new_name}' ga o'zgartirildi.", reply_markup=get_main_reply_keyboard())
+                return
+
+            if action == "adding_files":
+                folder_id = temp.get("folder_id")
+                is_vip_flag = temp.get("is_vip", 0)
+                cursor.execute("INSERT INTO files (folder_id, file_type, file_id, caption, is_vip, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                               (folder_id, "text", None, text, is_vip_flag, now_iso()))
+                conn.commit()
+                await message.reply("Matn (post) saqlandi. Yana yuboring yoki tugatish uchun 'END' yozing.")
+                return
+                
+            if action == "awaiting_folder_id_for_manage" and text.isdigit():
+                fid = int(text.strip())
+                cursor.execute("SELECT id, title, is_vip FROM folders WHERE id=?", (fid,))
+                r = cursor.fetchone()
+                if not r:
+                    await message.reply("Folder topilmadi.")
+                    clear_admin_state(uid)
+                    return
+                kb = ReplyKeyboardMarkup(resize_keyboard=True)
+                kb.add(KeyboardButton("Fayllarni ko'rish"))
+                kb.add(KeyboardButton("Fayl qo'shish ➕"))
+                kb.add(KeyboardButton("Nomini o'zgartirish ✏️"))
+                kb.add(KeyboardButton("VIP/Ochiq almashtirish"))
+                kb.add(KeyboardButton("Tugmani o'chirish 🗑️"))
+                kb.add(KeyboardButton("🏠 Menuga qaytish"))
+                set_admin_state(uid, "managing_folder", {"folder_id": fid})
+                await message.reply(f"Folder #{fid} boshqaruvi. Amalni tanlang:", reply_markup=kb)
+                return
+
+            if action == "awaiting_folder_id_for_add" and "-" in text and text.split("-")[0].strip().isdigit():
+                fid = int(text.split("-")[0].strip())
+                cursor.execute("SELECT id FROM folders WHERE id=?", (fid,))
+                if not cursor.fetchone():
+                    await message.reply("Folder ID topilmadi.")
+                    clear_admin_state(uid)
+                    return
+                kb = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+                kb.add(KeyboardButton("Ochiq fayl"), KeyboardButton("VIP fayl"))
+                kb.add(KeyboardButton("Bekor qilish"))
+                
+                set_admin_state(uid, "choosing_file_type_for_add", {"folder_id": fid})
+                await message.reply("Qo'shiladigan fayllar Ochiq bo'lsinmi yoki VIP?", reply_markup=kb)
+                return
+
+            if action == "choosing_file_type_for_add":
+                is_vip = 1 if "vip" in text.lower() else 0
+                folder_id = temp['folder_id']
+                set_admin_state(uid, "adding_files", {"folder_id": folder_id, "is_vip": is_vip})
+                await message.reply(f"Tanlandi. Endi {('VIP' if is_vip else 'Ochiq')} fayl yoki matn yuboring. Ketma-ket yuborishingiz mumkin. Tugatish uchun 'END' yozing.", reply_markup=types.ReplyKeyboardRemove())
+                return
+
+        except Exception as e:
+            log.exception("admin FSM text error: %s", e)
+            await message.reply("Admin jarayonida xatolik yuz berdi.")
+            clear_admin_state(uid)
+            return
+
+    # Not in admin FSM -> treat as navigation
+    parent = user_nav.get(uid)
+    folder_row = find_folder_by_title_and_parent(text, parent)
+    if not folder_row:
+        await message.reply("Tugma topilmadi. Iltimos menyudan tanlang yoki /start bosing.", reply_markup=get_main_reply_keyboard())
+        return
+    folder_id, title, parent_id, is_vip_folder = folder_row
+    
+    # >>>>> MUHIM O'ZGARTIRISH: VIP TEKSHIRUVI <<<<<
+    if is_vip_folder and uid not in ADMIN_IDS:
+        cursor.execute("SELECT is_vip, vip_expire FROM users WHERE telegram_id=?", (uid,))
+        user_data = cursor.fetchone()
+        is_vip_db = user_data[0] if user_data else 0
+        expire_str = user_data[1] if user_data else None
+        
+        is_active = False
+        is_expired = False
+        
+        if is_vip_db and expire_str:
+            try:
+                if datetime.fromisoformat(expire_str) > datetime.now():
+                    is_active = True
+                else:
+                    is_expired = True
+            except ValueError:
+                pass # noto'g'ri formatdagi sana
+        
+        if not is_active:
+            kb = ReplyKeyboardMarkup(resize_keyboard=True)
+            kb.add(KeyboardButton("⭐ VIP bo'lish"))
+            kb.add(KeyboardButton("⬅️ Orqaga"), KeyboardButton("🏠 Menuga qaytish"))
+            
+            if is_expired:
+                # Agar muddati o'tgan bo'lsa, bazani tozalaymiz
+                if is_vip_db:
+                    cursor.execute("UPDATE users SET is_vip=0 WHERE telegram_id=?", (uid,))
+                    conn.commit()
+                await message.reply("Sizning VIP obunangiz vaqti tugadi. Uni yangilash uchun quyidagi tugmani bosing.", reply_markup=kb)
+            else:
+                await message.reply("Bu bo'lim faqat VIP uchun. VIP bo'lishni xohlaysizmi?", reply_markup=kb)
+            return
+    # >>>>> O'ZGARTIRISH TUGADI <<<<<
+
+    cursor.execute("SELECT id FROM folders WHERE parent_id=?", (folder_id,))
+    subs = cursor.fetchone()
+    if subs:
+        user_nav[uid] = folder_id
+        await message.reply(f"Bo'lim: {title}\nIchki tugmalarni tanlang:", reply_markup=get_reply_keyboard_for_folder(folder_id))
+        return
+
+    files = list_files_in_folder(folder_id)
+    if not files:
+        await message.reply("Bu tugmada kontent mavjud emas.", reply_markup=get_reply_keyboard_for_folder(parent) if parent else get_main_reply_keyboard())
+        return
+
+    for fid, ftype, file_id, caption, f_vip in files:
+        if f_vip and not user_is_vip(uid) and uid not in ADMIN_IDS:
+            continue
+        try:
+            if ftype == "text":
+                await message.answer(caption or "")
+            elif ftype == "photo":
+                await bot.send_photo(uid, file_id, caption=caption or "")
+            elif ftype == "video":
+                await bot.send_video(uid, file_id, caption=caption or "")
+            elif ftype == "document":
+                await bot.send_document(uid, file_id, caption=caption or "")
+        except Exception as e:
+            log.exception("sending content error: %s", e)
+            await message.answer(f"Faylni yuborishda xatolik yuz berdi (ID: {fid})")
+
+    await message.answer("Boshqa bo'limni tanlashingiz mumkin.", reply_markup=get_reply_keyboard_for_folder(parent) if parent else get_main_reply_keyboard())
+
+
+# ---------------- CALLBACKS FOR PAYMENTS ----------------
+@dp.callback_query_handler(lambda c: c.data and (c.data.startswith("pay_accept_") or c.data.startswith("pay_decline_")))
+async def cb_payment_action(callback: types.CallbackQuery):
+    aid = callback.from_user.id
+    if aid not in ADMIN_IDS:
+        await callback.answer("Siz admin emassiz.")
+        return
+    parts = callback.data.split("_")
+    act = parts[1]
+    payment_id = int(parts[2])
+    cursor.execute("SELECT user_id, status FROM payments WHERE id=?", (payment_id,))
+    r = cursor.fetchone()
+    if not r:
+        await callback.answer("To'lov topilmadi.")
+        return
+    if r[1] != 'pending':
+        await callback.answer(f"Bu so'rov allaqachon {r[1]} qilingan.", show_alert=True)
+        await callback.message.edit_reply_markup()
+        return
+
+    user_row_id = r[0]
+    if act == "accept":
+        cursor.execute("UPDATE payments SET status='accepted' WHERE id=?", (payment_id,))
+        # >>>>> MUHIM O'ZGARTIRISH <<<<<
+        make_user_vip_by_rowid(user_row_id) # Bu funksiya 30 kunlik muddat qo'shadi
+        # >>>>> O'ZGARTIRISH TUGADI <<<<<
+        conn.commit()
+        cursor.execute("SELECT telegram_id FROM users WHERE id=?", (user_row_id,))
+        t = cursor.fetchone()
+        if t:
+            try:
+                await bot.send_message(t[0], "Sizning VIP to'lovingiz qabul qilindi. Tabriklaymiz! ⭐")
+            except Exception:
+                log.exception("notify user vip accept failed")
+        await callback.answer("To'lov qabul qilindi va foydalanuvchi VIP qilindi.")
+        await callback.message.edit_caption(callback.message.caption + "\n\n✅ QABUL QILINDI")
+    else: # decline
+        cursor.execute("UPDATE payments SET status='declined' WHERE id=?", (payment_id,))
+        conn.commit()
+        cursor.execute("SELECT telegram_id FROM users WHERE id=?", (user_row_id,))
+        t = cursor.fetchone()
+        if t:
+            try:
+                await bot.send_message(t[0], "Sizning VIP to'lovingiz rad etildi. Iltimos qayta urinib ko'ring yoki adminga murojaat qiling.")
+            except Exception:
+                log.exception("notify user vip decline failed")
+        await callback.answer("To'lov rad etildi.")
+        await callback.message.edit_caption(callback.message.caption + "\n\n❌ RAD ETILDI")
+
+
+# ---------------- ERROR HANDLER ----------------
+@dp.errors_handler()
+async def global_error_handler(update, error):
+    log.exception("Unhandled error: %s", error)
+    try:
+        if hasattr(update, "message") and update.message:
+            await update.message.reply("Xatolik yuz berdi, keyinroq urinib ko'ring.")
+    except Exception:
+        pass
+    return True
+
+async def main():
+    await dp.start_polling()
+
+if __name__ == "__main__":
+    asyncio.get_event_loop().run_until_complete(main())
